@@ -296,3 +296,5 @@ img{display:block;max-width:100%}
 .demo-call-rate{display:flex;align-items:baseline;gap:8px}.demo-call-rate b{font-size:1.8rem}
 .demo-call-steps{margin:0;padding-left:18px;display:grid;gap:6px;font-size:.88rem;line-height:1.4}
 @media(max-width:900px){.demo-call{grid-template-columns:1fr}}
+
+.p2p-stage{position:relative;display:block;aspect-ratio:16/9;min-height:0;padding:0;overflow:hidden}.p2p-remote{width:100%;height:100%;max-height:none;object-fit:cover}.p2p-self{position:absolute;right:14px;bottom:14px;width:min(26%,200px);aspect-ratio:4/3;object-fit:cover;border-radius:10px;border:2px solid rgba(255,255,255,.85);background:#111;transform:scaleX(-1)}.funded-video-actions .button{display:inline-flex;align-items:center;gap:6px}

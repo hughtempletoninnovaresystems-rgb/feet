@@ -26,4 +26,8 @@ WHERE status IN ('creating', 'pending', 'in_progress') AND expires_at <= now();
 DELETE FROM didit_webhook_events
 WHERE received_at < now() - interval '30 days';
 
+-- Call signalling is only needed while a call is being set up.
+DELETE FROM call_signals
+WHERE created_at < now() - interval '1 day';
+
 COMMIT;
