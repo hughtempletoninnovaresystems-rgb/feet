@@ -30,4 +30,10 @@ WHERE received_at < now() - interval '30 days';
 DELETE FROM call_signals
 WHERE created_at < now() - interval '1 day';
 
+-- End calls that were left active with no heartbeat from either person for an hour.
+UPDATE live_calls
+SET status = 'ended', ended_at = now()
+WHERE status = 'active'
+  AND COALESCE(GREATEST(client_heartbeat_at, model_heartbeat_at), created_at) < now() - interval '1 hour';
+
 COMMIT;

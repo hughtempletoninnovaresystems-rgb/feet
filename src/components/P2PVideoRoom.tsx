@@ -8,6 +8,12 @@ type Signal = { id: number; kind: Kind; sessionId: number | null; payload: Recor
 type Phase = "idle" | "starting" | "waiting" | "connecting" | "connected" | "ended";
 
 const CONNECT_TIMEOUT_MS = 30000;
+const HEARTBEAT_MS = 15000;
+const HEARTBEAT_FAILURES_BEFORE_STOP = 4;
+const ENDED_MESSAGES: Record<string, string> = {
+  insufficient_funds: "The call has ended because the client's token balance ran out.",
+  max_duration: "The call reached the maximum length and has ended.",
+};
 
 // One-to-one video over WebRTC. The client says "ready"; the model sends an offer for that session;
 // the client answers; both exchange ICE candidates. Cloudflare TURN relays media when a direct
@@ -27,6 +33,13 @@ export default function P2PVideoRoom({ callId, role }: { callId: string; role: "
   const timer = useRef<number | null>(null);
   const connectTimer = useRef<number | null>(null);
   const pollRef = useRef<() => Promise<void>>(async () => undefined);
+  const beatTimer = useRef<number | null>(null);
+  const beatPending = useRef(false);
+  const beatFailures = useRef(0);
+  const refreshTimer = useRef<number | null>(null);
+  const beatRef = useRef<() => Promise<void>>(async () => undefined);
+  const refreshRef = useRef<(seconds: number) => void>(() => undefined);
+  const [billing, setBilling] = useState<{ seconds: number; tokens: number } | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [status, setStatus] = useState("Join only if you are ready to share your camera and microphone.");
   const [error, setError] = useState("");
@@ -46,12 +59,15 @@ export default function P2PVideoRoom({ callId, role }: { callId: string; role: "
     if (connectTimer.current) window.clearTimeout(connectTimer.current);
     peer.current?.close();
     peer.current = null; session.current = null; pending.current = []; remoteReady.current = false; connected.current = false;
+    if (beatTimer.current) { window.clearTimeout(beatTimer.current); beatTimer.current = null; }
     if (remoteVideo.current) remoteVideo.current.srcObject = null;
   }, []);
 
   const stopAll = useCallback((message: string, failure = false) => {
     stopped.current = true;
     if (timer.current) window.clearTimeout(timer.current);
+    if (beatTimer.current) window.clearTimeout(beatTimer.current);
+    if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
     closePeer();
     stream.current?.getTracks().forEach((track) => track.stop());
     stream.current = null;
@@ -73,6 +89,7 @@ export default function P2PVideoRoom({ callId, role }: { callId: string; role: "
         connected.current = true;
         if (connectTimer.current) window.clearTimeout(connectTimer.current);
         setPhase("connected"); setStatus("Connected. Leave the session when you are finished.");
+        if (!beatTimer.current) void beatRef.current();
       } else if (connection.connectionState === "disconnected") setStatus("Connection interrupted. Trying to reconnect…");
       else if (connection.connectionState === "failed") {
         if (role === "client") stopAll("The call could not connect. Check your network and try again.", true);
@@ -148,19 +165,72 @@ export default function P2PVideoRoom({ callId, role }: { callId: string; role: "
   }, [callId, handle, stopAll]);
   useEffect(() => { pollRef.current = poll; }, [poll]);
 
+  // Tells the server this person is on the call. The server charges each minute once both people have
+  // sent a heartbeat, and answers with the call's state so either side stops when the call ends.
+  const beat = useCallback(async () => {
+    beatTimer.current = null;
+    if (stopped.current || !connected.current || beatPending.current) return;
+    beatPending.current = true;
+    try {
+      const response = await fetch(`/api/calls/${callId}/heartbeat`, { method: "POST" });
+      if (stopped.current) return;
+      if (response.status === 404 || response.status === 401 || response.status === 403) { stopAll("This video session has ended."); return; }
+      if (response.status === 503) { stopAll("Call billing is unavailable, so the call has been ended.", true); return; }
+      if (!response.ok) throw new Error("heartbeat failed");
+      beatFailures.current = 0;
+      const data = await response.json() as { status: string; billedSeconds: number; chargedTokens: number; endedReason: string | null };
+      setBilling({ seconds: data.billedSeconds, tokens: data.chargedTokens });
+      if (data.status !== "active") { stopAll(ENDED_MESSAGES[data.endedReason ?? ""] ?? "The call has ended."); return; }
+    } catch {
+      beatFailures.current += 1;
+      if (beatFailures.current >= HEARTBEAT_FAILURES_BEFORE_STOP) { stopAll("The connection to our servers was lost, so the call has ended.", true); return; }
+    } finally { beatPending.current = false; }
+    if (!stopped.current && connected.current) beatTimer.current = window.setTimeout(() => void beatRef.current(), HEARTBEAT_MS);
+  }, [callId, stopAll]);
+  useEffect(() => { beatRef.current = beat; }, [beat]);
+
+  // Relay credentials expire. Fetch new ones well before that, and have the model restart ICE so the
+  // relay allocation is renewed with the new credentials.
+  const scheduleRefresh = useCallback((expiresInSeconds: number) => {
+    if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
+    refreshTimer.current = window.setTimeout(async () => {
+      if (stopped.current) return;
+      try {
+        const response = await fetch(`/api/calls/${callId}/ice-servers`, { method: "POST" });
+        const data = await response.json() as { iceServers?: RTCIceServer[]; expiresInSeconds?: number };
+        if (!response.ok || !data.iceServers) throw new Error("refresh failed");
+        iceServers.current = data.iceServers;
+        const connection = peer.current;
+        if (connection) {
+          connection.setConfiguration({ ...connection.getConfiguration(), iceServers: data.iceServers });
+          if (role === "model" && session.current && connection.signalingState === "stable") {
+            const offer = await connection.createOffer({ iceRestart: true });
+            await connection.setLocalDescription(offer);
+            await post("offer", session.current, { sdp: { type: offer.type, sdp: offer.sdp } });
+          }
+        }
+        refreshRef.current(data.expiresInSeconds ?? expiresInSeconds);
+      } catch {
+        if (!stopped.current) refreshRef.current(80); // retry in about a minute
+      }
+    }, Math.max(30, Math.round(expiresInSeconds * 0.75)) * 1000);
+  }, [callId, post, role]);
+  useEffect(() => { refreshRef.current = scheduleRefresh; }, [scheduleRefresh]);
+
   const join = async () => {
     if (!stopped.current) return;
     setError(""); setPhase("starting"); setStatus("Starting your camera and microphone…");
-    stopped.current = false; cursor.current = null; connected.current = false;
+    stopped.current = false; cursor.current = null; connected.current = false; beatFailures.current = 0; setBilling(null);
     try {
       if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === "undefined") throw new Error("This browser cannot make video calls.");
       stream.current = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: { ideal: 1280 }, height: { ideal: 720 } } });
       if (localVideo.current) localVideo.current.srcObject = stream.current;
       setMuted(false); setCameraOff(false);
       const response = await fetch(`/api/calls/${callId}/ice-servers`, { method: "POST" });
-      const data = await response.json() as { iceServers?: RTCIceServer[]; error?: string };
+      const data = await response.json() as { iceServers?: RTCIceServer[]; expiresInSeconds?: number; error?: string };
       if (!response.ok || !data.iceServers) throw new Error(data.error ?? "This funded video session is unavailable.");
       iceServers.current = data.iceServers;
+      scheduleRefresh(data.expiresInSeconds ?? 3600);
       if (role === "client") {
         // Take the cursor first so nothing the model sends after "ready" is missed.
         const initial = await fetch(`/api/calls/${callId}/signal`, { cache: "no-store" });
@@ -181,28 +251,35 @@ export default function P2PVideoRoom({ callId, role }: { callId: string; role: "
   const leave = () => {
     const id = session.current;
     if (id) void post("hangup", id).catch(() => undefined);
+    void fetch(`/api/calls/${callId}/end`, { method: "POST", keepalive: true }).catch(() => undefined);
     stopAll("You left the video session.");
   };
 
   useEffect(() => {
-    const onPageHide = () => { if (!stopped.current && session.current) void post("hangup", session.current, {}, true).catch(() => undefined); };
+    const onPageHide = () => {
+      if (stopped.current) return;
+      if (session.current) void post("hangup", session.current, {}, true).catch(() => undefined);
+      void fetch(`/api/calls/${callId}/end`, { method: "POST", keepalive: true }).catch(() => undefined);
+    };
     window.addEventListener("pagehide", onPageHide);
     return () => {
       window.removeEventListener("pagehide", onPageHide);
       stopped.current = true;
       if (timer.current) window.clearTimeout(timer.current);
       if (connectTimer.current) window.clearTimeout(connectTimer.current);
+      if (beatTimer.current) window.clearTimeout(beatTimer.current);
+      if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
       peer.current?.close();
       stream.current?.getTracks().forEach((track) => track.stop());
     };
-  }, [post]);
+  }, [post, callId]);
 
   const toggleMute = () => { const next = !muted; stream.current?.getAudioTracks().forEach((track) => { track.enabled = !next; }); setMuted(next); };
   const toggleCamera = () => { const next = !cameraOff; stream.current?.getVideoTracks().forEach((track) => { track.enabled = !next; }); setCameraOff(next); };
   const active = phase === "waiting" || phase === "connecting" || phase === "connected" || phase === "starting";
 
   return <main className="funded-video-page">
-    <header><span className="eyebrow">PRIVATE VIDEO SESSION</span><h1>Video call</h1><p role="status">{status}</p></header>
+    <header><span className="eyebrow">PRIVATE VIDEO SESSION</span><h1>Video call</h1><p role="status">{status}</p>{billing && phase === "connected" && <p className="chat-safety">{billing.tokens} tokens charged · {Math.floor(billing.seconds / 60)} min paid</p>}</header>
     {error && <p role="alert" className="creator-media-error">{error}</p>}
     <div className="funded-video-stage p2p-stage">
       <video ref={remoteVideo} className="video-track p2p-remote" autoPlay playsInline />

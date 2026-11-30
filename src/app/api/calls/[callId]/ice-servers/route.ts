@@ -6,8 +6,8 @@ import { productionMarketplaceEnabled } from "@/lib/release-gates";
 
 export const runtime = "nodejs";
 
-// Credentials only need to outlast the longest call a client can fund, so keep them short.
-const CREDENTIAL_TTL_SECONDS = 60 * 60;
+// Short-lived; the call page asks again at 75% of this, so a call of any length stays relayed.
+const CREDENTIAL_TTL_SECONDS = 2 * 60 * 60;
 
 export async function POST(request: Request, { params }: { params: Promise<{ callId: string }> }) {
   try { assertSameOrigin(request); } catch { return jsonError("Request origin could not be verified.", 403); }
@@ -16,7 +16,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ cal
   if ((user.role !== "client" && user.role !== "model") || user.status !== "active" || !user.email_verified_at || !user.age_verified_at) return jsonError("An active, age-verified account is required.", 403);
   if (!productionMarketplaceEnabled()) return jsonError("Video calls are unavailable until marketplace and payment gates are complete.", 503);
   if (!cloudflareTurnConfigured()) return jsonError("Call connectivity is not configured.", 503);
-  if (!(await enforceRateLimit(request, `ice-servers:${user.id}`, 8, 900))) return rateLimitResponse();
+  if (!(await enforceRateLimit(request, `ice-servers:${user.id}`, 20, 900))) return rateLimitResponse();
   const { callId } = await params;
   if (!/^[0-9a-f-]{36}$/i.test(callId)) return jsonError("Video session not found.", 404);
   try {

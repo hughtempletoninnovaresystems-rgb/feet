@@ -37,6 +37,7 @@ const blankVariables = [
   "TWILIO_CONVERSATIONS_SERVICE_SID",
   "CLOUDFLARE_TURN_KEY_ID",
   "CLOUDFLARE_TURN_API_TOKEN",
+  "PLATFORM_COMMISSION_PERCENT",
 ];
 
 for (const key of blankVariables) {
